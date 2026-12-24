@@ -369,12 +369,25 @@ const BrainCanvas = ({ fixed = true, zIndex = -1, size = 1.7 }) => {
     const N = DUST + TRIS;
 
     /* ── Renderer / camera ── */
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    renderer.setClearColor(0x000000, 0);
     const DPR = Math.min(window.devicePixelRatio || 1, 2);
-    renderer.setPixelRatio(DPR);
-    mount.appendChild(renderer.domElement);
-    renderer.domElement.style.display = 'block';
+    const glCanvas = document.createElement('canvas');
+    let renderer = null;
+    try {
+      const context = glCanvas.getContext('webgl2', { antialias: true, alpha: true });
+      if (context) {
+        renderer = new THREE.WebGLRenderer({ canvas: glCanvas, context, antialias: true, alpha: true });
+        renderer.setClearColor(0x000000, 0);
+        renderer.setPixelRatio(DPR);
+      }
+    } catch {
+      // GPU initialization can fail even when a context was returned.
+      renderer?.dispose();
+      renderer = null;
+    }
+    const canvas = renderer ? renderer.domElement : document.createElement('canvas');
+    const ctx = renderer ? null : canvas.getContext('2d');
+    mount.appendChild(canvas);
+    canvas.style.display = 'block';
 
     const FOV = 35, CAM_Z = 700;
     const TAN_HALF = Math.tan((FOV * Math.PI) / 360);
@@ -387,7 +400,15 @@ const BrainCanvas = ({ fixed = true, zIndex = -1, size = 1.7 }) => {
       W = mount.clientWidth || window.innerWidth;
       H = mount.clientHeight || window.innerHeight;
       aspect = W / H;
-      renderer.setSize(W, H);
+      if (renderer) {
+        renderer.setSize(W, H);
+      } else {
+        canvas.width = Math.round(W * DPR);
+        canvas.height = Math.round(H * DPR);
+        canvas.style.width = `${W}px`;
+        canvas.style.height = `${H}px`;
+        ctx?.setTransform(DPR, 0, 0, DPR, 0, 0);
+      }
       camera.aspect = aspect;
       camera.updateProjectionMatrix();
       visH = 2 * CAM_Z * TAN_HALF;
@@ -473,6 +494,50 @@ const BrainCanvas = ({ fixed = true, zIndex = -1, size = 1.7 }) => {
     scene.add(points);
     resize();
 
+    // Project the same particles onto a 2D canvas when WebGL is unavailable.
+    const cssColors = [];
+    if (!renderer && ctx) {
+      const color = new THREE.Color();
+      for (let i = 0; i < N; i++) {
+        color.setRGB(colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]);
+        cssColors.push(color.getStyle());
+      }
+    }
+    const drawFallback = () => {
+      if (!ctx) return;
+      ctx.clearRect(0, 0, W, H);
+      const focal = H / (2 * TAN_HALF);
+      const pixelScale = Math.min(1.5, Math.max(0.7, H / 650));
+      for (let i = 0; i < N; i++) {
+        const depth = CAM_Z - pos[i * 3 + 2];
+        if (depth <= 1) continue;
+        const x = W / 2 + pos[i * 3] * focal / depth;
+        const y = H / 2 - pos[i * 3 + 1] * focal / depth;
+        const r = dyn[i * 4] * pixelScale * CAM_Z / depth / 2;
+        if (x < -r || x > W + r || y < -r || y > H + r) continue;
+        const facing = Math.max(0.22, Math.min(1, (normals[i * 3 + 2] + 0.25) / 0.6));
+        ctx.globalAlpha = Math.min(1, material.uniforms.uAlpha.value * facing * (1 + dyn[i * 4 + 3] * 0.5));
+        ctx.fillStyle = cssColors[i];
+        ctx.strokeStyle = cssColors[i];
+        ctx.beginPath();
+        const angle = dyn[i * 4 + 1];
+        for (let j = 0; j < 3; j++) {
+          const a = angle + j * Math.PI * 2 / 3;
+          const tx = x + Math.cos(a) * r;
+          const ty = y + Math.sin(a) * r;
+          if (j === 0) ctx.moveTo(tx, ty); else ctx.lineTo(tx, ty);
+        }
+        ctx.closePath();
+        if (dyn[i * 4 + 2] > 0.5) {
+          ctx.fill();
+        } else {
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+      ctx.globalAlpha = 1;
+    };
+
     /* ── Input ── */
     const mouse = { x: -9999, y: -9999, active: false };
     const onMove = (e) => {
@@ -490,10 +555,16 @@ const BrainCanvas = ({ fixed = true, zIndex = -1, size = 1.7 }) => {
     /* ── Loop ── */
     const clock = new THREE.Clock();
     let animId;
+    let lastFallbackFrame = -Infinity;
     let sm = (window.scrollY || 0) / window.innerHeight;   // smoothed scroll
 
     const animate = () => {
       animId = requestAnimationFrame(animate);
+      if (!renderer) {
+        const now = performance.now();
+        if (now - lastFallbackFrame < 1000 / 30) return;
+        lastFallbackFrame = now;
+      }
       const dt = Math.min(clock.getDelta(), 0.05);
       const t = clock.elapsedTime;
 
@@ -585,7 +656,8 @@ const BrainCanvas = ({ fixed = true, zIndex = -1, size = 1.7 }) => {
       posAttr.needsUpdate = true;
       dynAttr.needsUpdate = true;
       lAttr.needsUpdate = true;
-      renderer.render(scene, camera);
+      if (renderer) renderer.render(scene, camera);
+      else drawFallback();
     };
     animate();
 
@@ -597,11 +669,11 @@ const BrainCanvas = ({ fixed = true, zIndex = -1, size = 1.7 }) => {
       window.removeEventListener('resize', resize);
       geo.dispose();
       material.dispose();
-      renderer.dispose();
-      if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement);
+      renderer?.dispose();
+      if (mount.contains(canvas)) mount.removeChild(canvas);
       if (host && host.parentNode) host.parentNode.removeChild(host);
     };
-  }, [fixed, size]);
+  }, [fixed, size, zIndex]);
 
   // In fixed mode this is only an empty placeholder that keeps your hero layout;
   // the real canvas lives on <body>.
